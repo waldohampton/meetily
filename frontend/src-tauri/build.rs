@@ -21,7 +21,70 @@ fn main() {
     ffmpeg::ensure_ffmpeg_binary();
     onnxruntime::ensure_onnxruntime_runtime();
 
+    #[cfg(target_os = "windows")]
+    stage_dev_runtime_resources();
+
     tauri_build::build()
+}
+
+/// `tauri dev` does not copy Windows bundle resources or `externalBin` binaries
+/// into the target directory, but the app loads them relative to its own
+/// executable. Stage the Python-free runtime pieces next to the dev executable
+/// so `pnpm tauri:dev` behaves like the bundled app:
+/// - `ffmpeg.exe` (runtime looks up `ffmpeg.exe`, not the targeted externalBin name)
+/// - `templates/*.json` (summary templates directory)
+#[cfg(target_os = "windows")]
+fn stage_dev_runtime_resources() {
+    use std::path::{Path, PathBuf};
+
+    let (Ok(manifest_dir), Ok(out_dir)) = (
+        std::env::var("CARGO_MANIFEST_DIR"),
+        std::env::var("OUT_DIR"),
+    ) else {
+        return;
+    };
+    let manifest_dir = PathBuf::from(manifest_dir);
+    // OUT_DIR = <target>/<profile>/build/<pkg>-<hash>/out, so the directory
+    // holding the built executable is three levels up.
+    let Some(exe_dir) = Path::new(&out_dir).ancestors().nth(3).map(Path::to_path_buf) else {
+        return;
+    };
+
+    let ffmpeg_source = manifest_dir
+        .join("binaries")
+        .join("ffmpeg-x86_64-pc-windows-msvc.exe");
+    let ffmpeg_target = exe_dir.join("ffmpeg.exe");
+    if let Err(error) = std::fs::copy(&ffmpeg_source, &ffmpeg_target) {
+        println!(
+            "cargo:warning=Failed to stage ffmpeg.exe next to the executable at {}: {error}",
+            ffmpeg_target.display()
+        );
+    }
+
+    let templates_source = manifest_dir.join("templates");
+    let templates_target = exe_dir.join("templates");
+    if let Ok(entries) = std::fs::read_dir(&templates_source) {
+        if let Err(error) = std::fs::create_dir_all(&templates_target) {
+            println!(
+                "cargo:warning=Failed to create templates directory at {}: {error}",
+                templates_target.display()
+            );
+            return;
+        }
+        for entry in entries.flatten() {
+            let source = entry.path();
+            if source.extension().is_none_or(|ext| ext != "json") {
+                continue;
+            }
+            let target = templates_target.join(entry.file_name());
+            if let Err(error) = std::fs::copy(&source, &target) {
+                println!(
+                    "cargo:warning=Failed to stage template {} next to the executable: {error}",
+                    target.display()
+                );
+            }
+        }
+    }
 }
 
 /// Detects GPU acceleration capabilities and provides build guidance
