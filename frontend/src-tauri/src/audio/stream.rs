@@ -180,6 +180,8 @@ impl AudioStream {
               config.sample_rate().0, config.channels(), config.sample_format());
 
         // Create audio capture processor
+        // Capture device_type before it is moved into AudioCapture below (Windows tracker uses it later).
+        let is_microphone = matches!(device_type, DeviceType::Microphone);
         let capture = AudioCapture::new(
             device.clone(),
             state.clone(),
@@ -195,6 +197,16 @@ impl AudioStream {
         // Start the stream
         stream.play()?;
         info!("CPAL stream started for device: {}", device.name);
+
+        #[cfg(target_os = "windows")]
+        super::windows_audio::mark_active(
+            is_microphone,
+            super::windows_audio::StreamSignature {
+                device: device.name.clone(),
+                sample_rate: config.sample_rate().0,
+                channels: config.channels(),
+            },
+        );
 
         Ok(Self {
             device,
@@ -847,9 +859,9 @@ impl AudioStreamManager {
         self.microphone_stream = Some(stream);
     }
 
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn take_system_stream(&mut self) -> Option<AudioStream> { self.system_stream.take() }
-    #[cfg(target_os = "linux")]
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
     pub fn set_system_stream(&mut self, stream: AudioStream) { self.system_stream = Some(stream); }
 
     #[cfg(target_os = "linux")]

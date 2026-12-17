@@ -37,6 +37,11 @@ pub mod playback_monitor; // NEW: Playback device detection for BT warnings
 // Transcription module (provider abstraction, engine management, worker pool)
 pub mod transcription;
 
+// Windows endpoint tracking for the capture maintenance loop (stream swap on
+// default-device change / mix-format change / runtime stream error).
+#[cfg(target_os = "windows")]
+pub mod windows_audio;
+
 // Shared utilities for import and retranscription
 pub(crate) mod common;
 

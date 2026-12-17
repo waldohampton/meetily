@@ -1660,7 +1660,7 @@ fn spawn_device_event_processor<R: Runtime>(
     follow_defaults: (bool, bool),
 ) {
     tokio::spawn(async move {
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", target_os = "windows")))]
         let _ = follow_defaults;
         #[cfg(target_os = "linux")]
         let mut default_attempts = [(String::new(), 0u8), (String::new(), 0u8)];
@@ -1717,6 +1717,8 @@ fn spawn_device_event_processor<R: Runtime>(
                             break;
                         }
                     }
+                    #[cfg(target_os = "windows")]
+                    windows_maintain_streams(&app, &session, follow_defaults).await;
                     continue;
                 }
             };
@@ -2247,6 +2249,199 @@ async fn trigger_mic_fallback_to_default<R: Runtime>(
             }
         }
     }
+}
+
+// ============================================================================
+// WINDOWS: follow default endpoints and repair dead streams
+// ============================================================================
+
+/// Per-role swap bookkeeping for the Windows maintenance loop.
+#[cfg(target_os = "windows")]
+struct WinSwapState {
+    last_attempt: [Option<std::time::Instant>; 2],
+    failures: [u32; 2],
+}
+
+/// Slot 0 = microphone, slot 1 = system audio.
+#[cfg(target_os = "windows")]
+static WIN_SWAP: Mutex<WinSwapState> = Mutex::new(WinSwapState {
+    last_attempt: [None, None],
+    failures: [0, 0],
+});
+
+#[cfg(target_os = "windows")]
+fn win_role_slot(microphone: bool) -> usize {
+    if microphone { 0 } else { 1 }
+}
+
+/// True when this role may attempt a swap now. Enforces a 4 s cooldown per
+/// role so a device that is still settling (Bluetooth handshake, driver mode
+/// switch) is not reopened on every tick.
+#[cfg(target_os = "windows")]
+fn windows_swap_due(microphone: bool) -> bool {
+    let slot = win_role_slot(microphone);
+    let now = std::time::Instant::now();
+    let mut state = WIN_SWAP.lock().unwrap();
+    let due = state.last_attempt[slot]
+        .map_or(true, |last| now.duration_since(last) >= std::time::Duration::from_secs(4));
+    if due {
+        state.last_attempt[slot] = Some(now);
+    }
+    due
+}
+
+#[cfg(target_os = "windows")]
+fn win_record_failure(microphone: bool) -> u32 {
+    let slot = win_role_slot(microphone);
+    let mut state = WIN_SWAP.lock().unwrap();
+    state.failures[slot] = state.failures[slot].saturating_add(1);
+    state.failures[slot]
+}
+
+#[cfg(target_os = "windows")]
+fn win_reset_failures(microphone: bool) {
+    let slot = win_role_slot(microphone);
+    let mut state = WIN_SWAP.lock().unwrap();
+    state.failures[slot] = 0;
+}
+
+/// Windows counterpart of the Linux default-following loop. Runs on the same
+/// 2 s tick of the recording device-event processor.
+///
+/// Every tick it compares the endpoint each stream was opened on (tracked by
+/// `audio::windows_audio`) with the endpoint Windows has right now:
+/// - when the user is on "Default" (`follow_defaults`) the target is the
+///   current default endpoint, so a Bluetooth headset connecting/disconnecting
+///   or a mid-meeting switch between headset and laptop audio is followed;
+/// - when the user pinned a device the target is that same endpoint, but a
+///   changed shared-mode mix format (Bluetooth A2DP <-> hands-free 16 kHz
+///   mono) or a runtime stream error still forces a rebuild.
+///
+/// Mic swaps reuse the existing hot-swap path (`perform_mic_hot_swap_task`);
+/// system audio swaps rebuild the cpal loopback stream on the new endpoint.
+#[cfg(target_os = "windows")]
+async fn windows_maintain_streams<R: Runtime>(
+    app: &AppHandle<R>,
+    session: &Arc<super::RecordingState>,
+    follow_defaults: (bool, bool),
+) {
+    if !session_live(session) || !recording_live() {
+        return;
+    }
+
+    for (microphone, follow) in [(true, follow_defaults.0), (false, follow_defaults.1)] {
+        if microphone && MIC_SWAP_IN_PROGRESS.load(Ordering::SeqCst) {
+            continue; // mic fallback path owns the swap right now
+        }
+
+        let active = super::windows_audio::active(microphone);
+        let broken = super::windows_audio::is_broken(microphone);
+        let desired = if follow {
+            super::windows_audio::default_signature(microphone)
+        } else {
+            match &active {
+                Some(sig) => super::windows_audio::device_signature(microphone, &sig.device)
+                    .or_else(|| super::windows_audio::default_signature(microphone)),
+                None => super::windows_audio::default_signature(microphone),
+            }
+        };
+        let Some(desired) = desired else {
+            continue; // no endpoint available at all right now; retry next tick
+        };
+
+        let stale = broken
+            || match &active {
+                None => true,
+                Some(active) => *active != desired,
+            };
+        if !stale || !windows_swap_due(microphone) {
+            continue;
+        }
+
+        let role = if microphone { "Microphone" } else { "System audio" };
+        let result = if microphone {
+            let previous = active.as_ref().map(|sig| sig.device.clone()).unwrap_or_default();
+            perform_mic_hot_swap_task(desired.device.clone(), &previous, session, app.clone())
+                .await
+                .map(|_| ())
+        } else {
+            swap_windows_system_stream(session, &desired.device).await
+        };
+
+        match result {
+            Ok(()) => {
+                info!(
+                    "[WIN_AUDIO] {} stream open on '{}' ({} Hz, {} ch)",
+                    role, desired.device, desired.sample_rate, desired.channels
+                );
+                win_reset_failures(microphone);
+            }
+            Err(e) => {
+                let count = win_record_failure(microphone);
+                if count == 1 || count % 5 == 0 {
+                    warn!(
+                        "[WIN_AUDIO] {} stream repair on '{}' failed (attempt {}): {}",
+                        role, desired.device, count, e
+                    );
+                }
+            }
+        }
+    }
+}
+
+/// Rebuild the system-audio loopback stream on `device_name`, retiring the
+/// previous stream outside the manager lock. Mirrors the Linux swap flow.
+#[cfg(target_os = "windows")]
+async fn swap_windows_system_stream(
+    session: &Arc<super::RecordingState>,
+    device_name: &str,
+) -> Result<(), String> {
+    if !session_live(session) {
+        return Err("Recording stopped".into());
+    }
+
+    let device = Arc::new(super::AudioDevice::new(
+        device_name.to_string(),
+        super::DeviceType::Output,
+    ));
+    let stream = super::stream::AudioStream::create(
+        device.clone(),
+        session.clone(),
+        super::recording_state::DeviceType::System,
+        None,
+    )
+    .await
+    .map_err(|e| format!("Failed to open system audio stream on '{}': {}", device_name, e))?;
+
+    if !session_live(session) {
+        let _ = stream.stop().await;
+        return Err("Recording stopped".into());
+    }
+
+    let mut prepared = Some(stream);
+    let old = {
+        let mut guard = RECORDING_MANAGER.lock().unwrap();
+        match guard.as_mut() {
+            Some(manager) if recording_live() && Arc::ptr_eq(manager.get_state(), session) => {
+                let old = manager.take_system_stream_for_swap();
+                if let Some(stream) = prepared.take() {
+                    manager.set_system_stream_after_swap(stream, device.clone());
+                }
+                old
+            }
+            _ => None,
+        }
+    };
+    if let Some(stream) = prepared {
+        let _ = stream.stop().await;
+        return Err("Recording stopped".into());
+    }
+    if let Some(old) = old {
+        if let Err(e) = old.stop().await {
+            warn!("[WIN_AUDIO] Failed to stop retired system stream: {}", e);
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]

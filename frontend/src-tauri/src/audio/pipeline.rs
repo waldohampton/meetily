@@ -9,7 +9,7 @@ use rubato::{Resampler, SincFixedIn, SincInterpolationParameters, SincInterpolat
 use super::devices::AudioDevice;
 use super::recording_state::{AudioChunk, AudioError, RecordingState, DeviceType};
 use super::audio_processing::{audio_to_mono, LoudnessNormalizer, NoiseSuppressionProcessor, HighPassFilter};
-use super::vad::{ContinuousVadProcessor};
+use super::vad::{ContinuousVadProcessor, SpeechSegment};
 
 /// How long a silence must last before the VAD closes a speech segment, and
 /// therefore how long the audio clips handed to the ASR engine are.
@@ -920,6 +920,30 @@ impl AudioCapture {
             AudioError::StreamFailed
         };
 
+        // On Windows a stream error usually means the endpoint was
+        // reconfigured underneath us (Bluetooth profile switch, default
+        // device change, sleep/resume). The recording device-event processor
+        // watches for that and rebuilds the stream, so a single error must
+        // not burn the error budget that stops the recording — and ten of
+        // them must not silently end the meeting. Mark the role broken so the
+        // maintenance loop reopens it, and only surface genuinely fatal
+        // conditions.
+        #[cfg(target_os = "windows")]
+        {
+            let microphone = matches!(self.device_type, DeviceType::Microphone);
+            super::windows_audio::mark_broken(microphone);
+            if matches!(audio_error, AudioError::PermissionDenied) {
+                self.state.report_error(audio_error);
+            } else {
+                warn!(
+                    "[WIN_AUDIO] Stream error on '{}' — marking {:?} for rebuild",
+                    self.device.name, self.device_type
+                );
+            }
+            return;
+        }
+
+        #[cfg(not(target_os = "windows"))]
         self.state.report_error(audio_error);
     }
 }
@@ -972,6 +996,223 @@ impl PipelineLogStats {
     }
 }
 
+/// Minimum length of an ASR request produced by coalescing VAD bursts.
+///
+/// Whisper is a fixed 30-second-window model: a 2-3 s clip is zero-padded and
+/// leans on its subtitles prior, which is where boilerplate and dropped words
+/// come from. Batching bursts up to a few seconds of real speech gives the
+/// model enough context to transcribe reliably while still reading live.
+const ASR_MIN_CHUNK_MS: f64 = 4000.0;
+/// Hard cap for a live ASR request.
+const ASR_MAX_CHUNK_MS: f64 = 18000.0;
+/// Pauses up to this long are bridged inside one request; longer pauses end
+/// the request (once it is at least `ASR_MIN_CHUNK_MS` long).
+const ASR_BRIDGE_GAP_MS: f64 = 1500.0;
+/// Quiet time (wall clock, after the last burst) that dispatches a ready
+/// request without waiting for the speaker to continue.
+const ASR_QUIET_FLUSH_MS: u64 = 900;
+/// Quiet time after which even a short utterance is dispatched on its own.
+const ASR_SHORT_QUIET_FLUSH_MS: u64 = 2500;
+/// Minimum samples (50 ms at 16 kHz) for a request to be worth sending.
+const ASR_MIN_SAMPLES: usize = 800;
+/// VAD output is always 16 kHz mono.
+const ASR_SAMPLE_RATE: f64 = 16000.0;
+
+/// Coalesces VAD speech bursts into ASR-sized requests.
+///
+/// The VAD still closes a burst on every half-second pause (so text keeps
+/// flowing), but bursts are collected here and sent to the transcription
+/// worker once there is enough audio for Whisper to work with. Short pauses
+/// inside the pending request are filled with silence so word timing and the
+/// model's context stay continuous.
+#[derive(Default)]
+struct SpeechCoalescer {
+    pending: Vec<f32>,
+    start_ms: f64,
+    end_ms: f64,
+    last_burst_at: Option<std::time::Instant>,
+}
+
+impl SpeechCoalescer {
+    /// Add one VAD burst. Completed requests are appended to `out` as chunks
+    /// with `chunk_id` allocated from `next_id`.
+    fn push(&mut self, segment: SpeechSegment, out: &mut Vec<AudioChunk>, next_id: &mut u64) {
+        let seg_start = segment.start_timestamp_ms;
+        let seg_end = segment.end_timestamp_ms.max(seg_start);
+
+        if !self.pending.is_empty() {
+            let pending_ms = self.end_ms - self.start_ms;
+            let gap_ms = (seg_start - self.end_ms).max(0.0);
+            let merged_ms = pending_ms + gap_ms + (seg_end - seg_start);
+            let gap_is_a_boundary = gap_ms > ASR_BRIDGE_GAP_MS && pending_ms >= ASR_MIN_CHUNK_MS;
+            if gap_is_a_boundary || merged_ms > ASR_MAX_CHUNK_MS {
+                self.flush(out, next_id);
+            }
+        }
+
+        if self.pending.is_empty() {
+            self.start_ms = seg_start;
+            self.end_ms = seg_start;
+        } else if seg_start > self.end_ms {
+            // Bridge a short pause with silence rather than closing the request.
+            let silence = ((seg_start - self.end_ms) * ASR_SAMPLE_RATE / 1000.0) as usize;
+            self.pending.extend(std::iter::repeat(0.0).take(silence));
+        }
+
+        self.pending.extend_from_slice(&segment.samples);
+        self.end_ms = seg_end.max(self.end_ms);
+        self.last_burst_at = Some(std::time::Instant::now());
+    }
+
+    /// Called for every mixed audio window: dispatches the pending request
+    /// once the speaker has been quiet long enough.
+    fn tick(&mut self, out: &mut Vec<AudioChunk>, next_id: &mut u64) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let pending_ms = self.pending.len() as f64 * 1000.0 / ASR_SAMPLE_RATE;
+        let quiet_ms = self
+            .last_burst_at
+            .map_or(0, |at| at.elapsed().as_millis() as u64);
+        let long_request = pending_ms >= ASR_MIN_CHUNK_MS && quiet_ms >= ASR_QUIET_FLUSH_MS;
+        let short_utterance = self.pending.len() >= ASR_MIN_SAMPLES
+            && quiet_ms >= ASR_SHORT_QUIET_FLUSH_MS;
+        if long_request || short_utterance || pending_ms >= ASR_MAX_CHUNK_MS {
+            self.flush(out, next_id);
+        }
+    }
+
+    /// Dispatch whatever is pending. Fragments shorter than `ASR_MIN_SAMPLES`
+    /// are dropped (they cannot carry a word).
+    fn flush(&mut self, out: &mut Vec<AudioChunk>, next_id: &mut u64) {
+        if self.pending.is_empty() {
+            return;
+        }
+        let samples = std::mem::take(&mut self.pending);
+        let start_ms = self.start_ms;
+        self.start_ms = 0.0;
+        self.end_ms = 0.0;
+        self.last_burst_at = None;
+        if samples.len() < ASR_MIN_SAMPLES {
+            return;
+        }
+        out.push(AudioChunk {
+            data: samples,
+            sample_rate: 16000,
+            timestamp: start_ms / 1000.0,
+            chunk_id: *next_id,
+            device_type: DeviceType::Microphone,
+        });
+        *next_id += 1;
+    }
+}
+
+#[cfg(test)]
+mod speech_coalescer_tests {
+    use super::*;
+
+    fn burst(start_ms: f64, duration_ms: f64, value: f32) -> SpeechSegment {
+        let samples = vec![value; (duration_ms * ASR_SAMPLE_RATE / 1000.0) as usize];
+        SpeechSegment {
+            samples,
+            start_timestamp_ms: start_ms,
+            end_timestamp_ms: start_ms + duration_ms,
+            confidence: 0.9,
+        }
+    }
+
+    fn push_all(coalescer: &mut SpeechCoalescer, bursts: Vec<SpeechSegment>) -> Vec<AudioChunk> {
+        let mut out = Vec::new();
+        let mut next_id = 0u64;
+        for segment in bursts {
+            coalescer.push(segment, &mut out, &mut next_id);
+        }
+        out
+    }
+
+    #[test]
+    fn short_pauses_are_bridged_into_one_request() {
+        let mut coalescer = SpeechCoalescer::default();
+        let mut out = Vec::new();
+        let mut next_id = 0u64;
+
+        coalescer.push(burst(0.0, 2000.0, 1.0), &mut out, &mut next_id);
+        coalescer.push(burst(2500.0, 2000.0, 2.0), &mut out, &mut next_id);
+        assert!(out.is_empty(), "a 500 ms pause must not cut the request");
+
+        coalescer.last_burst_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(ASR_QUIET_FLUSH_MS + 50));
+        coalescer.tick(&mut out, &mut next_id);
+        assert_eq!(out.len(), 1);
+        // 2 s + 2 s of speech plus the 500 ms silence bridge
+        assert_eq!(out[0].data.len(), 72000);
+        assert_eq!(out[0].timestamp, 0.0);
+        assert_eq!(out[0].chunk_id, 0);
+    }
+
+    #[test]
+    fn long_pause_after_a_full_request_starts_a_new_one() {
+        let mut coalescer = SpeechCoalescer::default();
+        let out = push_all(
+            &mut coalescer,
+            vec![burst(0.0, 4000.0, 1.0), burst(6000.0, 1000.0, 2.0)],
+        );
+        assert_eq!(out.len(), 1, "a 2 s pause after a full request closes it");
+        assert_eq!(out[0].data.len(), 64000);
+        assert_eq!(out[0].timestamp, 0.0);
+        // The second burst begins the next request.
+        assert_eq!(coalescer.pending.len(), 16000);
+        assert_eq!(coalescer.start_ms, 6000.0);
+    }
+
+    #[test]
+    fn short_utterance_dispatches_after_longer_quiet() {
+        let mut coalescer = SpeechCoalescer::default();
+        let mut out = Vec::new();
+        let mut next_id = 0u64;
+
+        coalescer.push(burst(1000.0, 1500.0, 1.0), &mut out, &mut next_id);
+        coalescer.last_burst_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(ASR_QUIET_FLUSH_MS + 50));
+        coalescer.tick(&mut out, &mut next_id);
+        assert!(out.is_empty(), "short speech waits for the longer quiet window");
+
+        coalescer.last_burst_at =
+            Some(std::time::Instant::now() - std::time::Duration::from_millis(ASR_SHORT_QUIET_FLUSH_MS + 50));
+        coalescer.tick(&mut out, &mut next_id);
+        assert_eq!(out.len(), 1);
+        assert_eq!(out[0].data.len(), 24000);
+        assert_eq!(out[0].timestamp, 1.0);
+    }
+
+    #[test]
+    fn request_is_capped_at_max_length() {
+        let mut coalescer = SpeechCoalescer::default();
+        let out = push_all(
+            &mut coalescer,
+            vec![
+                burst(0.0, 8000.0, 1.0),
+                burst(9000.0, 8000.0, 2.0),
+                burst(18000.0, 2000.0, 3.0),
+            ],
+        );
+        assert_eq!(out.len(), 1, "17 s + 10 s would exceed the cap, so it flushes first");
+        assert_eq!(out[0].data.len(), 17 * 16000);
+        assert_eq!(coalescer.start_ms, 18000.0);
+    }
+
+    #[test]
+    fn tiny_fragments_are_dropped() {
+        let mut coalescer = SpeechCoalescer::default();
+        let mut out = Vec::new();
+        let mut next_id = 0u64;
+        coalescer.pending = vec![0.1; ASR_MIN_SAMPLES - 1];
+        coalescer.flush(&mut out, &mut next_id);
+        assert!(out.is_empty());
+        assert_eq!(next_id, 0);
+    }
+}
+
 /// VAD-driven audio processing pipeline
 /// Uses Voice Activity Detection to segment speech in real-time and send only speech to Whisper
 pub struct AudioPipeline {
@@ -979,6 +1220,8 @@ pub struct AudioPipeline {
     transcription_sender: mpsc::UnboundedSender<AudioChunk>,
     state: Arc<RecordingState>,
     vad_processor: ContinuousVadProcessor,
+    /// Coalesces short VAD bursts into ASR-sized requests (see `SpeechCoalescer`).
+    coalescer: SpeechCoalescer,
     sample_rate: u32,
     chunk_id_counter: u64,
     last_summary_time: std::time::Instant,
@@ -1055,6 +1298,7 @@ impl AudioPipeline {
             transcription_sender,
             state,
             vad_processor,
+            coalescer: SpeechCoalescer::default(),
             sample_rate,
             chunk_id_counter: 0,
             last_summary_time: std::time::Instant::now(),
@@ -1140,26 +1384,12 @@ impl AudioPipeline {
         // STEP 3: Send mixed audio for transcription (VAD + Whisper)
         match self.vad_processor.process_audio(&mixed_with_gain) {
             Ok(speech_segments) => {
+                let mut ready = Vec::new();
                 for segment in speech_segments {
-                    let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
-                    if segment.samples.len() >= 800 {
-                        self.log_stats.record_segment(duration_ms);
-                        let transcription_chunk = AudioChunk {
-                            data: segment.samples,
-                            sample_rate: 16000,
-                            timestamp: segment.start_timestamp_ms / 1000.0,
-                            chunk_id: self.chunk_id_counter,
-                            device_type: DeviceType::Microphone,
-                        };
-                        if self.transcription_sender.send(transcription_chunk).is_err() {
-                            self.log_stats.send_failures += 1;
-                        } else {
-                            self.chunk_id_counter += 1;
-                        }
-                    } else {
-                        self.log_stats.short += 1;
-                    }
+                    self.coalescer.push(segment, &mut ready, &mut self.chunk_id_counter);
                 }
+                self.coalescer.tick(&mut ready, &mut self.chunk_id_counter);
+                self.dispatch_transcription_chunks(ready);
             }
             Err(error) => self.log_stats.record_vad_failure(VadOperation::Process, &error),
         }
@@ -1182,30 +1412,31 @@ impl AudioPipeline {
         self.mix_ready(true, 0.0);
         match self.vad_processor.flush() {
             Ok(final_segments) => {
+                let mut ready = Vec::new();
                 for segment in final_segments {
-                    let duration_ms = segment.end_timestamp_ms - segment.start_timestamp_ms;
-                    if segment.samples.len() >= 800 {
-                        self.log_stats.record_segment(duration_ms);
-                        let transcription_chunk = AudioChunk {
-                            data: segment.samples,
-                            sample_rate: 16000,
-                            timestamp: segment.start_timestamp_ms / 1000.0,
-                            chunk_id: self.chunk_id_counter,
-                            device_type: DeviceType::Microphone,
-                        };
-                        if self.transcription_sender.send(transcription_chunk).is_err() {
-                            self.log_stats.send_failures += 1;
-                        } else {
-                            self.chunk_id_counter += 1;
-                        }
-                    } else {
-                        self.log_stats.short += 1;
-                    }
+                    self.coalescer.push(segment, &mut ready, &mut self.chunk_id_counter);
                 }
+                self.coalescer.flush(&mut ready, &mut self.chunk_id_counter);
+                self.dispatch_transcription_chunks(ready);
             }
             Err(error) => self.log_stats.record_vad_failure(VadOperation::Flush, &error),
         }
         Ok(())
+    }
+
+    /// Send coalesced requests to the transcription worker, counting stats.
+    fn dispatch_transcription_chunks(&mut self, chunks: Vec<AudioChunk>) {
+        for chunk in chunks {
+            if chunk.data.len() < ASR_MIN_SAMPLES {
+                self.log_stats.short += 1;
+                continue;
+            }
+            let duration_ms = chunk.data.len() as f64 * 1000.0 / ASR_SAMPLE_RATE;
+            self.log_stats.record_segment(duration_ms);
+            if self.transcription_sender.send(chunk).is_err() {
+                self.log_stats.send_failures += 1;
+            }
+        }
     }
 
     fn emit_log_summary(&mut self, final_summary: bool) {
