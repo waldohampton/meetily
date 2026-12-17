@@ -3,7 +3,7 @@ use std::{
     env,
     fs::{self, File},
     io::{Read, Write},
-    path::Path,
+    path::{Path, PathBuf},
     process,
 };
 
@@ -66,6 +66,7 @@ pub fn ensure_onnxruntime_runtime() {
                 "cargo:warning=Using verified bundled ONNX Runtime from {}",
                 destination.display()
             );
+            stage_runtime_next_to_executable(&destination);
             return;
         }
         Err(verification_error) => match fs::symlink_metadata(&destination) {
@@ -153,6 +154,37 @@ pub fn ensure_onnxruntime_runtime() {
         "cargo:warning=Bundled verified ONNX Runtime at {}",
         destination.display()
     );
+    stage_runtime_next_to_executable(&destination);
+}
+
+/// Copy the runtime DLLs next to the executable. `tauri dev` does not copy the
+/// Windows bundle resources (`binaries/onnxruntime` -> `.`) into the target
+/// directory, so without this the dev app cannot resolve `onnxruntime.dll` via
+/// `BaseDirectory::Resource` and speech recognition fails to initialize.
+fn stage_runtime_next_to_executable(staged_dir: &Path) {
+    let Ok(out_dir) = env::var("OUT_DIR").map(PathBuf::from) else {
+        return;
+    };
+    // OUT_DIR = <target>/<profile>/build/<pkg>-<hash>/out, so the directory
+    // holding the built executable is three levels up.
+    let Some(exe_dir) = out_dir.ancestors().nth(3) else {
+        return;
+    };
+
+    for artifact in ARTIFACTS {
+        if !artifact.output_name.ends_with(".dll") {
+            continue;
+        }
+        let source = staged_dir.join(artifact.output_name);
+        let target = exe_dir.join(artifact.output_name);
+        if !crate::stage_file(&source, &target) {
+            println!(
+                "cargo:warning=Failed to copy {} next to the executable at {}",
+                artifact.output_name,
+                target.display()
+            );
+        }
+    }
 }
 
 fn stage_runtime(archive_path: &Path, destination: &Path) -> Result<(), String> {
