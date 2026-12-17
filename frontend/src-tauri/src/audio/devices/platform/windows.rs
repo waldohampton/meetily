@@ -192,7 +192,18 @@ pub fn get_windows_device(audio_device: &AudioDevice) -> Result<(cpal::Device, c
                     if name == base_name || name.contains(base_name) {
                         // info!("Found matching output device: {}", name);
 
-                        // For output devices, we want to use them in loopback mode
+                        // Loopback capture in WASAPI shared mode must use the
+                        // render endpoint's mix format. Prefer the endpoint's
+                        // default config so the loopback client always matches
+                        // what Windows is actually rendering (Bluetooth headsets
+                        // flip between 48 kHz stereo and 16 kHz mono when they
+                        // enter hands-free mode, so a max-rate config is wrong).
+                        if let Ok(default_config) = device.default_output_config() {
+                            info!("Using default output config for loopback: {:?}", default_config);
+                            return Ok((device, default_config));
+                        }
+
+                        // Fall back to the supported configuration list.
                         if let Ok(supported_configs) = device.supported_output_configs() {
                             let configs: Vec<_> = supported_configs.collect();
                             if configs.is_empty() {
